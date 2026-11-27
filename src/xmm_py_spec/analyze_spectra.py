@@ -209,7 +209,7 @@ def find_grouped_spectra(
 
 
 def analyze_spectra(
-    download_path: str = "data/clustered_spectra",  # Changed from downloaded_spectra
+    download_path: str = "data/clustered_spectra",
     source_id: Optional[str] = None,
     method: str = "epicspeccombine"
 ) -> None:

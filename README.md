@@ -115,6 +115,18 @@ The package provides comprehensive logging and validation:
 - **Source-position Guard**: When the input CSV provides `ra`/`dec`, each extracted spectrum's header position is checked against the catalog position and rejected if it exceeds `--position-tolerance` (default 30″). This catches the silent wrong-source case where a stale `src_num` resolves to a different detection after archive reprocessing
 - **Session Summary**: Final validation report at the end of each download session
 
+Each requested camera is checked independently before its cached files are
+reused. Every exposure must have the requested observation/source identity,
+matching background and ARF references, and compatible response channels.
+Position checks cover every source spectrum when coordinates are supplied.
+`--rmf-optional` permits missing responses but still validates responses that
+are present.
+
+An invalid cached instrument set is replaced as a complete directory after
+the new download passes validation. The previous set is preserved under
+`<observation_directory>/rejected/<instrument>_<unique_id>/`. If promotion
+fails, the previous directory is restored. Other cameras are unaffected.
+
 > **Note**: The warning `More than one file found with the instrument: PN` from Astroquery is informational — it occurs when an observation has multiple exposures for the same instrument. All exposures are processed normally.
 
 ## Pipeline Commands

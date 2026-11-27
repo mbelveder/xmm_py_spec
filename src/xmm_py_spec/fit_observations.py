@@ -18,7 +18,9 @@ INSTRUMENTS = {
 }
 
 
-def _get_spectra_path(source_id: str, spec_type: str, download_path: Path) -> Path:
+def _get_spectra_path(
+    source_id: str, spec_type: str, download_path: Path
+) -> Path:
     """Get the path to spectra directory."""
     if spec_type == "individual":
         # For individual mode, just return the downloaded_spectra path

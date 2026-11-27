@@ -66,6 +66,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Literal, Optional
 from urllib.error import URLError
+from uuid import uuid4
 
 import pandas as pd
 from requests.exceptions import ConnectionError
@@ -88,6 +89,7 @@ from .core.validation import (  # noqa: E402
     validate_downloaded_files,
     validate_observation_table,
     validate_source_position,
+    validate_spectral_products,
     ValidationError
 )
 from .utils import load_source_list  # noqa: E402
@@ -551,6 +553,13 @@ def _validate_staged_inst_dir(
             f"Missing required {instrument} files in {inst_dir}: "
             f"{', '.join(missing)}"
         )
+    products = validate_spectral_products(
+        inst_dir, instrument, rmf_optional=rmf_optional,
+        obs_id=obs_id, src_num=src_num,
+    )
+    problems = {name: errors for name, errors in products.items() if errors}
+    if problems:
+        raise ValidationError(f'Invalid exposure products: {problems}')
     if pos_tol_arcsec is None or ra is None or dec is None:
         return
     separation = validate_source_position(
@@ -623,15 +632,33 @@ def _move_staged_files(
     level: str,
     instrument: InstrumentType
 ) -> None:
-    """Move staged files from temp dir to final output location."""
+    """Replace an instrument set without merging stale exposures or losing it.
+
+    Copy onto the destination filesystem first. Preserve the previous set
+    under rejected/, then rename the complete replacement into place.
+    """
     target = output_dir / level / instrument
-    target.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f'.{instrument}-', dir=target.parent) as tmp:
+        incoming = Path(tmp) / 'incoming'
+        shutil.copytree(inst_dir, incoming)
+        _replace_instrument_dir(
+            incoming, target, output_dir / 'rejected'
+        )
+
+
+def _replace_instrument_dir(incoming, target, rejected_root):
+    """Promote a complete directory, restoring the previous set on failure."""
+    previous = None
+    if target.exists() or target.is_symlink():
+        rejected_root.mkdir(parents=True, exist_ok=True)
+        previous = rejected_root / f'{target.name}_{uuid4().hex}'
+        target.rename(previous)
     try:
-        for sub in inst_dir.iterdir():
-            shutil.move(str(sub), str(target / sub.name))
+        incoming.rename(target)
     except Exception:
-        if target.exists():
-            shutil.rmtree(target)
+        if previous is not None:
+            previous.rename(target)
         raise
 
 
@@ -665,6 +692,22 @@ def _parse_coord(value) -> Optional[float]:
         return None
 
 
+def _existing_instrument_valid(
+    directory, instrument, rmf_optional, ra, dec, tolerance, obs_id, src_num
+):
+    """Revalidate all products and positions before reusing an instrument."""
+    if not directory.is_dir():
+        return False
+    try:
+        _validate_staged_inst_dir(
+            directory, instrument, rmf_optional,
+            ra, dec, tolerance, obs_id, src_num,
+        )
+    except (ValidationError, RuntimeError, OSError, ValueError):
+        return False
+    return True
+
+
 def _download_pps_observation(
     srcid: str,
     obs_id: str,
@@ -696,24 +739,20 @@ def _download_pps_observation(
                 )
             )
 
-    if output_dir.exists():
-        all_empty = all(
-            is_directory_empty(output_dir / level / inst)
-            for inst in instruments
-            if (output_dir / level / inst).exists()
-        )
-        if not all_empty:
-            _log_and_update(
-                srcid, obs_id, str(src_num), download_path,
-                "SKIPPED_EXISTS", obs_data, level
-            )
-            console.print(
-                f"  [yellow]→[/yellow] Skipping {obs_id}/{src_num}"
-                " (already downloaded)"
-            )
-            return ["SKIPPED_EXISTS"] * len(instruments)
     statuses = []
     for instrument in instruments:
+        final_dir = output_dir / level / instrument
+        if _existing_instrument_valid(
+            final_dir, instrument, rmf_optional, ra, dec,
+            pos_tol_arcsec, obs_id, src_num,
+        ):
+            status = f'SKIPPED_VALID ({instrument})'
+            _log_and_update(
+                srcid, obs_id, str(src_num), download_path,
+                status, obs_data, level,
+            )
+            statuses.append(status)
+            continue
         try:
             _desc("downloading")
             tar_file = download_xmm_data(
@@ -730,6 +769,10 @@ def _download_pps_observation(
             tar_file.unlink(missing_ok=True)
             time.sleep(DOWNLOAD_THROTTLE_SECONDS)
             final_dir = output_dir / level / instrument
+            _validate_staged_inst_dir(
+                final_dir, instrument, rmf_optional,
+                ra, dec, pos_tol_arcsec, obs_id, src_num,
+            )
             validation = validate_downloaded_files(
                 final_dir, instrument=instrument, rmf_optional=rmf_optional
             )
@@ -924,9 +967,11 @@ def find_incomplete_downloads(
 ) -> List[str]:
     """Find and return list of incomplete downloads with relative paths."""
     incomplete = []
-    for pps_dir in base_path.glob(f"**/{LEVEL}/{DEFAULT_INSTRUMENT}/"):
+    for pps_dir in base_path.glob(f"**/{LEVEL}/*/"):
+        if pps_dir.name not in INSTRUMENTS:
+            continue
         validation = validate_downloaded_files(
-            pps_dir, instrument=DEFAULT_INSTRUMENT, rmf_optional=rmf_optional
+            pps_dir, instrument=pps_dir.name, rmf_optional=rmf_optional
         )
         if not all(validation.values()):
             missing = [k for k, v in validation.items() if not v]
@@ -967,8 +1012,12 @@ def log_validation_results(
             f.write("  Incomplete downloads:\n")
             for dir_info in incomplete_dirs:
                 f.write(f"  - {dir_info}\n")
-        else:
+        elif not session_statuses or all(
+            s.startswith(('SUCCESS', 'SKIPPED')) for s in session_statuses
+        ):
             f.write("  All downloads complete and validated successfully\n")
+        else:
+            f.write("  Session has failed/incomplete downloads; see above\n")
         f.write("=" * 80 + "\n")
 
 
@@ -1120,7 +1169,10 @@ def main():
             instruments=instruments,
             cleanup=not args.keep_source,
             level=args.level,
-            rmf_optional=args.rmf_optional
+            rmf_optional=args.rmf_optional,
+            pos_tol_arcsec=(
+                None if args.no_position_check else args.position_tolerance
+            ),
         )
     except Exception as e:
         console.print(f"[red]Download failed:[/red] {e}")
